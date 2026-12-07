@@ -11,6 +11,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   prepare:
@@ -120,6 +121,7 @@ jobs:
           category: /research/${{ matrix.snapshot_id }}
           output: reports/codeql
           upload: never
+          checkout_path: ${{github.workspace}}/source
 
       - name: Upload scanner reports
         if: ${{ always() }}
