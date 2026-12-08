@@ -27,7 +27,12 @@ def main():
     with output.open("w", newline="", encoding="utf-8-sig") as f:
         writer = csv.DictWriter(f, fieldnames=columns)
         writer.writeheader()
-        for metadata in root.glob("scan-*/reports/snapshot.json"):
+        metadata_files = sorted(root.glob("scan-*/snapshot.json"))
+        metadata_files.extend(
+            path for path in sorted(root.glob("scan-*/reports/snapshot.json"))
+            if path not in metadata_files
+        )
+        for metadata in metadata_files:
             base = metadata.parent
             try:
                 item = json.loads(metadata.read_text(encoding="utf-8"))
