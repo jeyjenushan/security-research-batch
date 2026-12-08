@@ -117,7 +117,7 @@ jobs:
           languages: ${{ matrix.codeql_languages }}
           build-mode: none
           source-root: ${{ github.workspace }}/source
-          threads: 1
+          threads: 2
 
       - name: Analyze with CodeQL
         if: ${{ matrix.codeql_languages != '' }}
