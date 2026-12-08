@@ -157,11 +157,15 @@ jobs:
           path: all-scans
           merge-multiple: false
 
-      - name: Build findings summary
-        run: python scripts/summarize_scan_artifacts.py all-scans scanner-summary.csv
+      - name: Build findings summary inside the collected scan files
+        run: python scripts/summarize_scan_artifacts.py all-scans all-scans/scanner-summary.csv
 
-      - name: Upload shard summary
+      # GitHub packages an uploaded artifact as one downloadable ZIP. This bundle
+      # contains every scan-*/reports directory plus the shard summary CSV.
+      - name: Upload one ZIP containing all shard scan results
+        if: ${{ always() }}
         uses: actions/upload-artifact@v4
         with:
-          name: scanner-summary-shard-${{ inputs.shard }}
-          path: scanner-summary.csv
+          name: scanner-results-shard-${{ inputs.shard }}
+          path: all-scans/
+          if-no-files-found: warn
