@@ -116,7 +116,8 @@ jobs:
         with:
           languages: ${{ matrix.codeql_languages }}
           build-mode: none
-          source-root: ${{ github.workspace }}/source
+          source-root: source
+          queries: security-extended
           threads: 2
 
       - name: Analyze with CodeQL
