@@ -9,110 +9,189 @@ on:
         type: choice
         options: ["1", "2", "3", "4", "5"]
 
+# SARIF is stored in Actions artifacts; it is not uploaded to GitHub code scanning.
 permissions:
   contents: read
-  actions: read
-  security-events: read
+
+env:
+  OPENPYXL_VERSION: "3.1.5"
+  SEMGREP_VERSION: "1.188.0"
+  SNYK_VERSION: "1.1309.1"
 
 jobs:
   prepare:
+    name: Prepare shard ${{ inputs.shard }}
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     outputs:
       matrix: ${{ steps.matrix.outputs.matrix }}
+      has_work: ${{ steps.matrix.outputs.has_work }}
+      snapshot_count: ${{ steps.matrix.outputs.snapshot_count }}
     steps:
       - name: Check out research repository
         uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
-      - name: Install workbook reader
-        run: python -m pip install openpyxl
+      - name: Install pinned workbook reader
+        run: python -m pip install "openpyxl==${{ env.OPENPYXL_VERSION }}"
 
-      - name: Build scan matrix
+      - name: Build and validate scan matrix
         id: matrix
+        env:
+          SHARD: ${{ inputs.shard }}
         run: |
-          python scripts/build_scan_matrix.py sha_audit_result.xlsx --shard '${{ inputs.shard }}' > matrix.json
-          echo "matrix=$(cat matrix.json)" >> "$GITHUB_OUTPUT"
+          test -f sha_audit_result.xlsx
+          python scripts/build_scan_matrix.py sha_audit_result.xlsx --shard "$SHARD" --shards 5 > matrix.json
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          data = json.loads(Path("matrix.json").read_text(encoding="utf-8"))
+          items = data.get("include")
+          if not isinstance(items, list):
+              raise SystemExit("Matrix JSON must contain an include list.")
+          if len(items) > 200:
+              raise SystemExit(f"Unexpectedly large shard: {len(items)} snapshots.")
+          encoded = json.dumps(data, separators=(",", ":"))
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write(f"matrix={encoded}\n")
+              output.write(f"has_work={'true' if items else 'false'}\n")
+              output.write(f"snapshot_count={len(items)}\n")
+          print(f"Prepared {len(items)} snapshots for shard {os.environ['SHARD']}/5.")
+          PY
 
   scan:
+    name: Scan ${{ matrix.snapshot_id }}
     needs: prepare
-    if: ${{ needs.prepare.outputs.matrix != '' }}
+    if: ${{ needs.prepare.outputs.has_work == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
     strategy:
       fail-fast: false
+      max-parallel: 8
       matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
-    runs-on: ubuntu-24.04
     env:
       SEMGREP_APP_TOKEN: ${{ secrets.SEMGREP_APP_TOKEN }}
       SEMGREP_REPO_NAME: ${{ matrix.repo }}
       SEMGREP_BRANCH: research-${{ matrix.snapshot_id }}
       SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+
     steps:
       - name: Check out research repository
         uses: actions/checkout@v6
-
-      - name: Check out target source revision
-        uses: actions/checkout@v6
         with:
-          repository: ${{ matrix.repo }}
-          ref: ${{ matrix.sha }}
-          path: source
-          fetch-depth: 1
+          persist-credentials: false
 
       - name: Create report directory and snapshot metadata
         env:
           SNAPSHOT_JSON: ${{ toJson(matrix) }}
         run: |
           mkdir -p reports
-          python -c 'import json,os; json.dump(json.loads(os.environ["SNAPSHOT_JSON"]), open("reports/snapshot.json","w"), indent=2)'
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          Path("reports/snapshot.json").write_text(
+              json.dumps(json.loads(os.environ["SNAPSHOT_JSON"]), indent=2) + "\n",
+              encoding="utf-8",
+          )
+          PY
+
+      - name: Check out exact target source revision
+        id: target_checkout
+        uses: actions/checkout@v6
+        with:
+          repository: ${{ matrix.repo }}
+          ref: ${{ matrix.sha }}
+          path: source
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Verify checked-out SHA
+        id: verify_sha
+        env:
+          EXPECTED_SHA: ${{ matrix.sha }}
+        run: |
+          ACTUAL_SHA="$(git -C source rev-parse HEAD)"
+          echo "expected=$EXPECTED_SHA"
+          echo "actual=$ACTUAL_SHA"
+          if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
+            echo "::error::Checked-out commit does not match the requested SHA."
+            exit 1
+          fi
 
       - name: Set up Python for Semgrep
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
-      - name: Install Semgrep CLI
-        run: python -m pip install --upgrade semgrep
+      - name: Install pinned Semgrep CLI
+        run: python -m pip install "semgrep==${{ env.SEMGREP_VERSION }}"
 
       - name: Semgrep Community Edition
+        id: semgrep_ce
         continue-on-error: true
-        run: semgrep scan --config p/security-audit --sarif --output reports/semgrep-ce.sarif source
+        run: |
+          set +e
+          semgrep scan --config p/security-audit --sarif --output reports/semgrep-ce.sarif source
+          exit_code=$?
+          echo "exit_code=$exit_code" >> "$GITHUB_OUTPUT"
+          exit "$exit_code"
 
       - name: Semgrep AppSec Platform
+        id: semgrep_appsec
         if: ${{ env.SEMGREP_APP_TOKEN != '' }}
         continue-on-error: true
         working-directory: source
-        run: semgrep ci --sarif --output ../reports/semgrep-appsec.sarif
+        run: |
+          set +e
+          semgrep ci --sarif --output ../reports/semgrep-appsec.sarif
+          exit_code=$?
+          echo "exit_code=$exit_code" >> "$GITHUB_OUTPUT"
+          exit "$exit_code"
 
       - name: Note missing Semgrep AppSec token
         if: ${{ env.SEMGREP_APP_TOKEN == '' }}
-        run: |
-          echo "Semgrep AppSec skipped: add SEMGREP_APP_TOKEN to repository Actions secrets."
+        run: echo "Semgrep AppSec was skipped because SEMGREP_APP_TOKEN is not configured."
 
-      - name: Set up Node for Snyk
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-
-      - name: Install Snyk CLI
+      - name: Set up Node.js for Snyk
         if: ${{ env.SNYK_TOKEN != '' }}
-        run: npm install --global snyk
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          package-manager-cache: false
+
+      - name: Install pinned Snyk CLI
+        if: ${{ env.SNYK_TOKEN != '' }}
+        run: npm install --global "snyk@${{ env.SNYK_VERSION }}"
 
       - name: Snyk Code
+        id: snyk_code
         if: ${{ env.SNYK_TOKEN != '' }}
         continue-on-error: true
-        run: snyk code test --sarif-file-output=reports/snyk-code.sarif source
+        run: |
+          set +e
+          snyk code test --sarif-file-output=reports/snyk-code.sarif source
+          exit_code=$?
+          echo "exit_code=$exit_code" >> "$GITHUB_OUTPUT"
+          exit "$exit_code"
 
       - name: Note missing Snyk token
         if: ${{ env.SNYK_TOKEN == '' }}
-        run: |
-          echo "Snyk Code skipped: add SNYK_TOKEN to repository Actions secrets."
+        run: echo "Snyk Code was skipped because SNYK_TOKEN is not configured."
 
       - name: Initialize CodeQL
+        id: codeql_init
         if: ${{ matrix.codeql_languages != '' }}
-        uses: github/codeql-action/init@v4
+        uses: github/codeql-action/init@v4.39.5
         with:
           languages: ${{ matrix.codeql_languages }}
           build-mode: none
@@ -121,8 +200,9 @@ jobs:
           threads: 2
 
       - name: Analyze with CodeQL
+        id: codeql_analyze
         if: ${{ matrix.codeql_languages != '' }}
-        uses: github/codeql-action/analyze@v4
+        uses: github/codeql-action/analyze@v4.39.5
         with:
           category: /research/${{ matrix.snapshot_id }}
           output: reports/codeql
@@ -130,43 +210,331 @@ jobs:
           upload-database: false
           checkout_path: ${{ github.workspace }}/source
 
-      - name: Upload scanner reports
-        if: ${{ always() }}
-        uses: actions/upload-artifact@v4
+      # A valid empty SARIF is zero findings; a missing SARIF is an incomplete scan.
+      - name: Write scanner status manifest
+        if: always()
+        env:
+          SNAPSHOT_JSON: ${{ toJson(matrix) }}
+          CE_OUTCOME: ${{ steps.semgrep_ce.outcome }}
+          CE_EXIT_CODE: ${{ steps.semgrep_ce.outputs.exit_code }}
+          APPSEC_OUTCOME: ${{ steps.semgrep_appsec.outcome }}
+          APPSEC_EXIT_CODE: ${{ steps.semgrep_appsec.outputs.exit_code }}
+          SNYK_OUTCOME: ${{ steps.snyk_code.outcome }}
+          SNYK_EXIT_CODE: ${{ steps.snyk_code.outputs.exit_code }}
+          CODEQL_INIT_OUTCOME: ${{ steps.codeql_init.outcome }}
+          CODEQL_ANALYZE_OUTCOME: ${{ steps.codeql_analyze.outcome }}
+          CODEQL_VERSION: ${{ steps.codeql_init.outputs.codeql-version }}
+          APPSEC_TOKEN_PRESENT: ${{ secrets.SEMGREP_APP_TOKEN != '' }}
+          SNYK_TOKEN_PRESENT: ${{ secrets.SNYK_TOKEN != '' }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import shutil
+          import subprocess
+          from pathlib import Path
+
+          def version(command):
+              executable = shutil.which(command[0])
+              if not executable:
+                  return None
+              result = subprocess.run(
+                  [executable, *command[1:]],
+                  text=True,
+                  stdout=subprocess.PIPE,
+                  stderr=subprocess.STDOUT,
+                  check=False,
+              )
+              return result.stdout.strip() or None
+
+          def inspect_sarif(paths):
+              found = []
+              results = 0
+              errors = []
+              for path in paths:
+                  if not path.is_file():
+                      continue
+                  try:
+                      data = json.loads(path.read_text(encoding="utf-8-sig"))
+                      runs = data.get("runs")
+                      if data.get("version") not in ("2.1.0", "2.0.0") or not isinstance(runs, list) or not runs:
+                          raise ValueError("missing supported SARIF version or runs")
+                      results += sum(len(run.get("results", [])) for run in runs)
+                      found.append(str(path))
+                  except Exception as exc:
+                      errors.append({"file": str(path), "error": str(exc)})
+              if errors:
+                  state = "invalid"
+              elif found:
+                  state = "valid"
+              else:
+                  state = "missing"
+              return {"state": state, "files": found, "result_count": results, "errors": errors}
+
+          snapshot = json.loads(os.environ["SNAPSHOT_JSON"])
+          codeql_files = sorted(Path("reports/codeql").rglob("*.sarif")) if Path("reports/codeql").exists() else []
+          tool_specs = {
+              "Semgrep CE": {
+                  "outcome": os.getenv("CE_OUTCOME", "skipped"),
+                  "exit_code": os.getenv("CE_EXIT_CODE") or None,
+                  "sarif": inspect_sarif([Path("reports/semgrep-ce.sarif")]),
+                  "version": version(["semgrep", "--version"]),
+                  "configuration": "p/security-audit",
+                  "required": True,
+              },
+              "Semgrep AppSec": {
+                  "outcome": os.getenv("APPSEC_OUTCOME", "skipped"),
+                  "exit_code": os.getenv("APPSEC_EXIT_CODE") or None,
+                  "sarif": inspect_sarif([Path("reports/semgrep-appsec.sarif")]),
+                  "version": version(["semgrep", "--version"]),
+                  "configuration": "Semgrep CI organization policy",
+                  "token_present": os.getenv("APPSEC_TOKEN_PRESENT") == "true",
+                  "required": True,
+              },
+              "Snyk Code": {
+                  "outcome": os.getenv("SNYK_OUTCOME", "skipped"),
+                  "exit_code": os.getenv("SNYK_EXIT_CODE") or None,
+                  "sarif": inspect_sarif([Path("reports/snyk-code.sarif")]),
+                  "version": version(["snyk", "--version"]),
+                  "configuration": "Snyk Code",
+                  "token_present": os.getenv("SNYK_TOKEN_PRESENT") == "true",
+                  "required": True,
+              },
+              "CodeQL": {
+                  "outcome": os.getenv("CODEQL_ANALYZE_OUTCOME", "skipped"),
+                  "init_outcome": os.getenv("CODEQL_INIT_OUTCOME", "skipped"),
+                  "sarif": inspect_sarif(codeql_files),
+                  "version": os.getenv("CODEQL_VERSION") or version(["codeql", "version"]),
+                  "configuration": "security-extended",
+                  "languages": snapshot.get("codeql_languages", ""),
+                  "required": bool(snapshot.get("codeql_languages", "")),
+              },
+          }
+
+          # A valid SARIF alone does not prove the scan completed. Require
+          # documented success/finding exit codes for each CLI scanner.
+          def completed(name, accepted_exit_codes):
+              tool = tool_specs[name]
+              try:
+                  exit_code = int(tool.get("exit_code"))
+              except (TypeError, ValueError):
+                  exit_code = None
+              return (
+                  tool["required"]
+                  and tool["sarif"]["state"] == "valid"
+                  and exit_code in accepted_exit_codes
+              )
+
+          tool_specs["Semgrep CE"]["complete"] = completed("Semgrep CE", {0})
+          tool_specs["Semgrep AppSec"]["complete"] = completed("Semgrep AppSec", {0, 1})
+          tool_specs["Snyk Code"]["complete"] = completed("Snyk Code", {0, 1})
+          codeql = tool_specs["CodeQL"]
+          codeql["complete"] = (
+              not codeql["required"]
+              or (
+                  codeql["outcome"] == "success"
+                  and codeql["init_outcome"] == "success"
+                  and codeql["sarif"]["state"] == "valid"
+              )
+          )
+
+          target_sha = None
+          if Path("source").exists():
+              result = subprocess.run(
+                  ["git", "-C", "source", "rev-parse", "HEAD"],
+                  text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False,
+              )
+              if result.returncode == 0:
+                  target_sha = result.stdout.strip()
+
+          manifest = {
+              "snapshot": snapshot,
+              "run_id": os.getenv("RUN_ID"),
+              "run_attempt": os.getenv("RUN_ATTEMPT"),
+              "workflow_ref": os.getenv("WORKFLOW_REF"),
+              "workflow_sha": os.getenv("WORKFLOW_SHA"),
+              "target_checkout_sha": target_sha,
+              "tools": tool_specs,
+          }
+          Path("reports/scanner-status.json").write_text(
+              json.dumps(manifest, indent=2, sort_keys=True) + "\n",
+              encoding="utf-8",
+          )
+          PY
+
+      - name: Upload scanner reports and status
+        if: always()
+        uses: actions/upload-artifact@v5
         with:
           name: scan-${{ matrix.snapshot_id }}
           path: reports/
-          if-no-files-found: warn
+          if-no-files-found: error
+          retention-days: 14
 
   summarize:
-    if: ${{ always() && needs.prepare.result == 'success' }}
+    name: Bundle shard ${{ inputs.shard }} results
+    if: always() && needs.prepare.result == 'success'
     needs: [prepare, scan]
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - name: Check out research repository
         uses: actions/checkout@v6
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          persist-credentials: false
+
+      - name: Create summary directory
+        run: mkdir -p all-scans
 
       - name: Download this shard's scan artifacts
-        uses: actions/download-artifact@v4
+        id: download_scans
+        if: always()
+        continue-on-error: true
+        uses: actions/download-artifact@v8
         with:
           pattern: scan-*
           path: all-scans
           merge-multiple: false
 
-      - name: Build findings summary inside the collected scan files
+      - name: Save expected matrix
+        env:
+          EXPECTED_MATRIX_JSON: ${{ needs.prepare.outputs.matrix }}
+          SNAPSHOT_COUNT: ${{ needs.prepare.outputs.snapshot_count }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          Path("all-scans/expected-matrix.json").write_text(
+              json.dumps(json.loads(os.environ["EXPECTED_MATRIX_JSON"]), indent=2) + "\n",
+              encoding="utf-8",
+          )
+          Path("all-scans/expected-count.txt").write_text(
+              os.environ.get("SNAPSHOT_COUNT", "0") + "\n",
+              encoding="utf-8",
+          )
+          PY
+
+      - name: Build findings count CSV
+        id: raw_summary
+        if: always()
+        continue-on-error: true
         run: python scripts/summarize_scan_artifacts.py all-scans all-scans/scanner-summary.csv
 
-      # GitHub packages an uploaded artifact as one downloadable ZIP. This bundle
-      # contains every scan-*/reports directory plus the shard summary CSV.
-      - name: Upload one ZIP containing all shard scan results
-        if: ${{ always() }}
-        uses: actions/upload-artifact@v4
+      - name: Verify snapshots and scanner reports
+        id: completeness
+        if: always()
+        env:
+          EXPECTED_MATRIX_JSON: ${{ needs.prepare.outputs.matrix }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          root = Path("all-scans")
+          expected = json.loads(os.environ["EXPECTED_MATRIX_JSON"]).get("include", [])
+          missing_artifacts = []
+          invalid_metadata = []
+          missing_reports = []
+          required_tools = ["Semgrep CE", "Semgrep AppSec", "Snyk Code", "CodeQL"]
+
+          for item in expected:
+              snapshot_id = item["snapshot_id"]
+              artifact_dir = root / f"scan-{snapshot_id}"
+              if not artifact_dir.is_dir():
+                  missing_artifacts.append(snapshot_id)
+                  continue
+              snapshot_path = artifact_dir / "snapshot.json"
+              status_path = artifact_dir / "scanner-status.json"
+              try:
+                  snapshot = json.loads(snapshot_path.read_text(encoding="utf-8"))
+                  if snapshot.get("snapshot_id") != snapshot_id or snapshot.get("repo") != item.get("repo") or snapshot.get("sha") != item.get("sha"):
+                      invalid_metadata.append(snapshot_id)
+              except Exception:
+                  invalid_metadata.append(snapshot_id)
+              try:
+                  manifest = json.loads(status_path.read_text(encoding="utf-8"))
+                  if manifest.get("target_checkout_sha") != item.get("sha"):
+                      invalid_metadata.append(snapshot_id)
+                  tool_results = manifest.get("tools", {})
+              except Exception:
+                  missing_reports.append({"snapshot_id": snapshot_id, "tool": "scanner-status.json"})
+                  continue
+
+              for tool in required_tools:
+                  entry = tool_results.get(tool, {})
+                  if tool == "CodeQL" and not item.get("codeql_languages"):
+                      continue
+                  sarif_state = entry.get("sarif", {}).get("state")
+                  if sarif_state != "valid" or entry.get("complete") is not True:
+                      missing_reports.append({
+                          "snapshot_id": snapshot_id,
+                          "tool": tool,
+                          "state": sarif_state or "status missing",
+                          "complete": entry.get("complete", False),
+                          "exit_code": entry.get("exit_code"),
+                          "outcome": entry.get("outcome"),
+                      })
+
+          complete = bool(expected) and not (missing_artifacts or invalid_metadata or missing_reports)
+          report = {
+              "expected_snapshot_count": len(expected),
+              "downloaded_snapshot_count": len(list(root.glob("scan-*"))),
+              "missing_artifacts": missing_artifacts,
+              "invalid_metadata": sorted(set(invalid_metadata)),
+              "missing_or_invalid_reports": missing_reports,
+              "complete": complete,
+          }
+          (root / "completeness.json").write_text(
+              json.dumps(report, indent=2, sort_keys=True) + "\n",
+              encoding="utf-8",
+          )
+          summary = [
+              "## Scanner artifact completeness",
+              "",
+              f"- Expected snapshots: {len(expected)}",
+              f"- Downloaded scan artifacts: {report['downloaded_snapshot_count']}",
+              f"- Missing artifacts: {len(missing_artifacts)}",
+              f"- SHA/metadata mismatches: {len(set(invalid_metadata))}",
+              f"- Missing or invalid required reports: {len(missing_reports)}",
+              f"- Complete: {'yes' if complete else 'no'}",
+          ]
+          if missing_artifacts:
+              summary += ["", "Missing artifact IDs: " + ", ".join(missing_artifacts[:30])]
+          if invalid_metadata:
+              summary += ["", "Metadata mismatch IDs: " + ", ".join(sorted(set(invalid_metadata))[:30])]
+          if missing_reports:
+              summary += ["", "Missing reports (first 30):"]
+              summary += [
+                  f"- {x['snapshot_id']} / {x['tool']} "
+                  f"(SARIF: {x.get('state', 'status missing')}, "
+                  f"exit: {x.get('exit_code')}, complete: {x.get('complete', False)})"
+                  for x in missing_reports[:30]
+              ]
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+              f.write("\n".join(summary) + "\n")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f"complete={'true' if complete else 'false'}\n")
+          print(json.dumps(report, indent=2))
+          PY
+
+      - name: Upload one ZIP containing all shard results
+        if: always()
+        uses: actions/upload-artifact@v5
         with:
           name: scanner-results-shard-${{ inputs.shard }}
           path: all-scans/
-          if-no-files-found: warn
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Mark incomplete shard as failed
+        if: always() && steps.completeness.outputs.complete != 'true'
+        run: |
+          echo "::error::The shard is incomplete. Open completeness.json in the uploaded artifact and rerun snapshots with missing reports."
+          exit 1
