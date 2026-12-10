@@ -12,6 +12,7 @@ on:
 # SARIF is stored in Actions artifacts; it is not uploaded to GitHub code scanning.
 permissions:
   contents: read
+  security-events: read
 
 env:
   OPENPYXL_VERSION: "3.1.5"
